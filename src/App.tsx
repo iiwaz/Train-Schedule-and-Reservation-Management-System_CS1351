@@ -5,6 +5,8 @@ import { auth, database } from "./firebase";
 import LoginForm from "./LoginForm";
 import ReportModal from "./Reportmodal";
 import { sendTicketEmail, printTicket } from "./ticketUtils";
+import { executeR2NetworkContingency, watchConnectionStatus } from "./reservationContingency";
+import { encryptTicket, decryptTicket } from "./cryptoUtils";
 import IconText from "./IconText";
 import { CheckCircle2, Mail, Search, X, Printer, Ban, AlertTriangle, TrainFront, Pencil, Check, Loader2 } from "lucide-react";
 
@@ -79,6 +81,50 @@ const labelStyle: React.CSSProperties = {
   fontSize:"12px", color:"#94b4c1", display:"block", marginBottom:"5px", fontWeight:"500",
 };
 
+// ----------------- مزامنة الحجوزات المحفوظة محلياً (R2) مع حجز المقاعد -----------------
+const PENDING_KEY = "rihal_pending_reservations";
+let syncRunning = false;   // يمنع تشغيل مزامنتين في نفس الوقت (تكرار الحجز)
+
+async function syncOfflineBookings(uid: string): Promise<{synced:number; rejected:number}> {
+  if (syncRunning) return { synced:0, rejected:0 };
+  syncRunning = true;
+  let synced = 0, rejected = 0;
+  try {
+    let pending: {uid:string; data:Record<string,any>}[] = [];
+    try { pending = JSON.parse(localStorage.getItem(PENDING_KEY) || "[]"); } catch { pending = []; }
+
+    const remaining: typeof pending = [];
+    for (const item of pending) {
+      if (item.uid !== uid) { remaining.push(item); continue; }   // حجز لحساب آخر
+      try {
+        const t = await decryptTicket(item.data, uid);            // التفاصيل مشفّرة، نفكّها محلياً فقط لمعرفة الرحلة
+        if (!t.date || !t.trainNumber) { remaining.push(item); continue; }
+        const need    = Number(t.passengers) || 1;
+        const seatRef = ref(database, `seats/${t.date}/${t.trainNumber}`);
+        const res = await runTransaction(seatRef, (cur) => {
+          const used = Number(cur) || 0;
+          if (used + need > SEATS_PER_TRIP) return;               // الرحلة اكتملت أثناء انقطاع الاتصال
+          return used + need;
+        });
+        if (!res.committed) { rejected++; continue; }             // يُحذف من الطابور ويُبلَّغ المستخدم
+        try {
+          await push(ref(database, `tickets/${uid}`), item.data);
+          synced++;
+        } catch (err) {
+          await runTransaction(seatRef, (cur) => Math.max(0, (Number(cur) || 0) - need));   // تراجع عن حجز المقاعد
+          remaining.push(item);
+        }
+      } catch {
+        remaining.push(item);                                     // فشل الاتصال: نحتفظ به للمحاولة لاحقاً
+      }
+    }
+    localStorage.setItem(PENDING_KEY, JSON.stringify(remaining));
+  } finally {
+    syncRunning = false;
+  }
+  return { synced, rejected };
+}
+
 export default function App() {
   const [loggedIn, setLoggedIn] = useState(false);
   const [username, setUsername] = useState("");
@@ -136,16 +182,42 @@ export default function App() {
 
   useEffect(()=>{
     if (!loggedIn || !uid) return;
-    const unsub = onValue(ref(database,`tickets/${uid}`),(snap)=>{
+    let latest = 0;
+    const unsub = onValue(ref(database,`tickets/${uid}`), async (snap)=>{
+      const run = ++latest;
       const data = snap.val();
-      if (data){
-        const list:Ticket[] = Object.entries(data).map(([id,val]:any)=>({id,...val}));
-        list.sort((a,b)=>b.createdAt-a.createdAt);
-        setTickets(list);
-      } else setTickets([]);
+      if (!data){ setTickets([]); return; }
+      // فك التشفير محلياً قبل العرض (قاعدة البيانات لا تحتوي إلا على نص مشفر)
+      const list:Ticket[] = await Promise.all(
+        Object.entries(data).map(async ([id,val]:any)=>({ id, ...(await decryptTicket(val, uid)) } as Ticket))
+      );
+      if (run !== latest) return;          // تجاهل النتيجة القديمة إذا وصل تحديث أحدث
+      list.sort((a,b)=>b.createdAt-a.createdAt);
+      setTickets(list);
     });
-    return ()=>unsub();
+    return ()=>{ latest++; unsub(); };
   },[loggedIn, uid]);
+
+  // ---- حالة الاتصال + مزامنة الحجوزات المحفوظة محلياً (R2) ----
+  const [isOnline, setIsOnline] = useState(true);
+  useEffect(() => watchConnectionStatus(setIsOnline), []);
+
+  useEffect(() => {
+    if (!loggedIn || !uid) return;
+    const sync = async () => {
+      const { synced, rejected } = await syncOfflineBookings(uid);
+      if (synced > 0){
+        setSuccessMsg(`تمت مزامنة ${synced} حجز كان محفوظاً محلياً`);
+        setTimeout(()=>setSuccessMsg(""),6000);
+      }
+      if (rejected > 0){
+        alert(`تعذّر تأكيد ${rejected} حجز تم أثناء انقطاع الاتصال لأن مقاعد الرحلة اكتملت`);
+      }
+    };
+    if (navigator.onLine) sync();
+    window.addEventListener("online", sync);
+    return () => window.removeEventListener("online", sync);
+  }, [loggedIn, uid]);
 
   // المقاعد المحجوزة لكل رحلة في التاريخ المختار (مشتركة بين كل الحسابات)
   const [booked, setBooked] = useState<Record<string,number>>({});
@@ -188,6 +260,23 @@ export default function App() {
       status:        "مؤكد",
       createdAt:     Date.now(),
     };
+    // تشفير بيانات التذكرة قبل أي حفظ (محلي أو في قاعدة البيانات)
+    let secureTicket: Record<string, any>;
+    try {
+      secureTicket = await encryptTicket(ticketData, uid);
+    } catch (e:any) {
+      alert("تعذّر تشفير بيانات الحجز: "+e?.message);
+      setLoading(false); return;
+    }
+
+    // بدون إنترنت: نحفظ الحجز المشفّر محلياً ويُؤكَّد (مع التحقق من المقاعد) عند عودة الاتصال
+    if (!navigator.onLine) {
+      const msg = await executeR2NetworkContingency(secureTicket, database, uid);
+      alert(msg + "\nسيتم التحقق من توفر المقاعد وتأكيد الحجز تلقائياً عند عودة الاتصال.");
+      setLoading(false);
+      return;
+    }
+
     try {
       // حجز المقاعد بشكل ذرّي حتى لا تتجاوز الرحلة 100 مقعد
       const seatRef = ref(database,`seats/${form.date}/${selectedFlight.trainNumber}`);
@@ -201,7 +290,7 @@ export default function App() {
         setLoading(false); return;
       }
       try {
-        await push(ref(database,`tickets/${uid}`), ticketData);
+        await push(ref(database,`tickets/${uid}`), secureTicket);
       } catch(err){
         await runTransaction(seatRef,(cur)=>Math.max(0,(Number(cur)||0)-form.passengers));  // تراجع عن الحجز
         throw err;
@@ -235,7 +324,15 @@ export default function App() {
       setForm({passengerName:"",passengerEmail:"",from:"",to:"",date:"",seatClass:"درجة ثانية",passengers:1});
       closeModal();
       setTimeout(()=>setSuccessMsg(""),6000);
-    } catch(e:any){ alert("خطأ: "+e?.message); }
+    } catch(e:any){
+      if (!navigator.onLine){
+        // انقطع الاتصال أثناء الحجز: نحفظه محلياً بدل فقدانه
+        const msg = await executeR2NetworkContingency(secureTicket, database, uid);
+        alert(msg);
+      } else {
+        alert("خطأ: "+e?.message);
+      }
+    }
     setLoading(false);
   };
 
@@ -337,6 +434,11 @@ export default function App() {
 
       {/* ----------------- Main ----------------- */}
       <main className="flex-1 p-4 md:p-8 overflow-y-auto">
+        {!isOnline && (
+          <div style={{background:"rgba(239,68,68,0.1)",border:"1px solid rgba(239,68,68,0.35)",borderRadius:"12px",padding:"10px 16px",marginBottom:"16px",color:"#fca5a5",fontSize:"13px"}}>
+            لا يوجد اتصال بالإنترنت — الحجوزات ستُحفظ محلياً وتُؤكَّد عند عودة الاتصال
+          </div>
+        )}
         {successMsg && (
           <div style={{background:"rgba(34,197,94,0.1)",border:"1px solid rgba(34,197,94,0.3)",borderRadius:"12px",padding:"14px 20px",marginBottom:"20px",color:"#4ade80",display:"flex",alignItems:"center",gap:"10px",fontSize:"14px"}}>
             <IconText icon={CheckCircle2} size={18}>{successMsg}</IconText>
