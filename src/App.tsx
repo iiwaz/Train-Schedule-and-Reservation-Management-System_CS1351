@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect } from "react";
-import { ref, push, onValue, update } from "firebase/database";
+import { ref, push, onValue, update, runTransaction } from "firebase/database";
 import { signOut } from "firebase/auth";
 import { auth, database } from "./firebase";
 import LoginForm from "./LoginForm";
@@ -7,8 +7,7 @@ import ReportModal from "./Reportmodal";
 import { sendTicketEmail, printTicket } from "./ticketUtils";
 import IconText from "./IconText";
 import { CheckCircle2, Mail, Search, X, Printer, Ban, AlertTriangle, TrainFront, Pencil, Check, Loader2 } from "lucide-react";
-import { executeR2NetworkContingency, syncPendingReservations, watchConnectionStatus } from "./reservationContingency";
-import { encryptTicket, decryptTicket } from "./cryptoUtils";
+
 // ----------------- Types -----------------
 interface Ticket {
   id: string; from: string; to: string; date: string;
@@ -19,12 +18,29 @@ interface Ticket {
 }
 interface Flight {
   trainNumber: string; departureTime: string; arrivalTime: string;
-  duration: string; price: number; seats: number; type: string;
+  duration: string; price: number;
 }
 
 // ----------------- Constants -----------------
-const STATIONS     = ["الرياض","جدة","مكة المكرمة","المدينة المنورة","الدمام","الخبر","القصيم"];
+const STATIONS     = ["الرياض","القصيم","جدة","المدينة","الدمام"];
 const SEAT_CLASSES = ["درجة أولى","درجة ثانية","درجة أعمال"];
+
+// ---- إعدادات الرحلات (عدّلها هنا بسهولة) ----
+const CLASS_PRICES: Record<string,number> = {   // السعر للراكب حسب الدرجة (نفس السعر لكل الرحلات)
+  "درجة ثانية": 100,
+  "درجة أولى":  180,
+  "درجة أعمال": 300,
+};
+const SEATS_PER_TRIP  = 100;                    // عدد مقاعد كل رحلة
+const TRAIN_SPEED_KMH = 200;                    // سرعة القطار (نفسها لكل الرحلات)
+const DEPARTURES      = ["06:00","10:00","14:00","17:00"];   // 4 رحلات يومياً لكل مسار
+const DISTANCES_KM: Record<string,number> = {   // المسافة التقريبية بين المحطات
+  "الرياض|القصيم":330,  "الرياض|جدة":950,   "الرياض|المدينة":850,  "الرياض|الدمام":450,
+  "القصيم|جدة":800,     "القصيم|المدينة":400, "القصيم|الدمام":700,
+  "جدة|المدينة":420,    "جدة|الدمام":1350,   "المدينة|الدمام":1300,
+};
+const distanceBetween = (a:string,b:string)=> DISTANCES_KM[`${a}|${b}`] ?? DISTANCES_KM[`${b}|${a}`] ?? 500;
+const toTime = (mins:number)=>`${String(Math.floor(mins/60)%24).padStart(2,"0")}:${String(mins%60).padStart(2,"0")}`;
 
 const ICONS = {
   logo:       "Imges/logo.png",
@@ -37,20 +53,21 @@ const ICONS = {
   Printer:    "Imges/Printer.png",
 };
 
-function generateFlights(from: string): Flight[] {
-  const base = [
-    { dep:"06:00", arr:"09:30", dur:"3س 30د", price:120, seats:42, type:"سريع" },
-    { dep:"08:15", arr:"12:00", dur:"3س 45د", price:95,  seats:18, type:"عادي" },
-    { dep:"11:30", arr:"14:45", dur:"3س 15د", price:140, seats:60, type:"فائق السرعة" },
-    { dep:"14:00", arr:"17:30", dur:"3س 30د", price:110, seats:35, type:"سريع" },
-    { dep:"17:45", arr:"21:15", dur:"3س 30د", price:100, seats:8,  type:"عادي" },
-    { dep:"20:00", arr:"23:20", dur:"3س 20د", price:130, seats:55, type:"سريع" },
-  ];
-  return base.map((f, i) => ({
-    trainNumber: `RR-${String((from.charCodeAt(0) + i * 7) % 900 + 100)}`,
-    departureTime: f.dep, arrivalTime: f.arr, duration: f.dur,
-    price: f.price, seats: f.seats, type: f.type,
-  }));
+function generateFlights(from: string, to: string, seatClass: string): Flight[] {
+  const durMin = Math.round(distanceBetween(from,to)/TRAIN_SPEED_KMH*60/5)*5;     // نفس السرعة => المدة حسب المسافة
+  const h = Math.floor(durMin/60), m = durMin%60;
+  const duration = m ? `${h}س ${m}د` : `${h}س`;
+  const fi = STATIONS.indexOf(from)+1, ti = STATIONS.indexOf(to)+1;
+  return DEPARTURES.map((dep,i)=>{
+    const [dh,dm] = dep.split(":").map(Number);
+    return {
+      trainNumber:   `RR-${fi}${ti}${i+1}`,              // رقم ثابت لكل رحلة (مسار + ترتيب)
+      departureTime: dep,
+      arrivalTime:   toTime(dh*60+dm+durMin),
+      duration,
+      price:         CLASS_PRICES[seatClass] ?? 100,
+    };
+  });
 }
 
 const inputStyle: React.CSSProperties = {
@@ -117,22 +134,31 @@ export default function App() {
     return `${p>0?"+":""}${p}%`;
   };
 
-    useEffect(()=>{
+  useEffect(()=>{
     if (!loggedIn || !uid) return;
-    let latest = 0;
-    const unsub = onValue(ref(database,`tickets/${uid}`), async (snap)=>{
-      const run = ++latest;
+    const unsub = onValue(ref(database,`tickets/${uid}`),(snap)=>{
       const data = snap.val();
-      if (!data){ setTickets([]); return; }
-      const list:Ticket[] = await Promise.all(
-        Object.entries(data).map(async ([id,val]:any)=>({ id, ...(await decryptTicket(val, uid)) } as Ticket))
-      );
-      if (run !== latest) return;          // تجاهل النتيجة القديمة إذا وصل تحديث أحدث
-      list.sort((a,b)=>b.createdAt-a.createdAt);
-      setTickets(list);
+      if (data){
+        const list:Ticket[] = Object.entries(data).map(([id,val]:any)=>({id,...val}));
+        list.sort((a,b)=>b.createdAt-a.createdAt);
+        setTickets(list);
+      } else setTickets([]);
     });
-    return ()=>{ latest++; unsub(); };
+    return ()=>unsub();
   },[loggedIn, uid]);
+
+  // المقاعد المحجوزة لكل رحلة في التاريخ المختار (مشتركة بين كل الحسابات)
+  const [booked, setBooked] = useState<Record<string,number>>({});
+  useEffect(()=>{
+    if (!loggedIn || !showModal || step==="form" || !form.date) return;
+    const unsub = onValue(
+      ref(database,`seats/${form.date}`),
+      (snap)=>setBooked(snap.val()||{}),
+      ()=>setBooked({})
+    );
+    return ()=>unsub();
+  },[loggedIn, showModal, step, form.date]);
+  const seatsLeft = (f:Flight)=> Math.max(0, SEATS_PER_TRIP-(booked[f.trainNumber]||0));
 
   const openModal  = ()=>{ setStep("form"); setSelectedFlight(null); setFlights([]); setEmailStatus("idle"); setShowModal(true); };
   const closeModal = ()=>{ setShowModal(false); setStep("form"); setSelectedFlight(null); setEmailStatus("idle"); };
@@ -145,21 +171,9 @@ export default function App() {
       alert("يرجى إدخال بريد إلكتروني صحيح"); return;
     }
     if (form.from===form.to){ alert("محطة المغادرة والوصول لا يمكن أن تكون نفسها"); return; }
-    setFlights(generateFlights(form.from));
+    setFlights(generateFlights(form.from, form.to, form.seatClass));
     setStep("results");
   };
-
-    // ===== اختبار R2 =====
-  const [isOnline, setIsOnline] = useState(true);
-  useEffect(() => watchConnectionStatus(setIsOnline), []);
-
-  useEffect(() => {
-    if (!loggedIn || !uid) return;
-    const sync = () => { syncPendingReservations(database, uid); };
-    sync();
-    window.addEventListener("online", sync);
-    return () => window.removeEventListener("online", sync);
-  }, [loggedIn, uid]);
 
   const handleBooking = async ()=>{
     if (!selectedFlight) return;
@@ -174,23 +188,24 @@ export default function App() {
       status:        "مؤكد",
       createdAt:     Date.now(),
     };
-
-        let secureTicket: Record<string, any>;
     try {
-      secureTicket = await encryptTicket(ticketData, uid);
-    } catch (e:any) {
-      alert("تعذّر تشفير بيانات الحجز: "+e?.message);
-      setLoading(false); return;
-    }
-
-        if (!navigator.onLine) {
-      const msg = await executeR2NetworkContingency(secureTicket, database, uid);
-      alert(msg);
-      setLoading(false);
-      return;
-    }
-    try {
-      await push(ref(database,`tickets/${uid}`), secureTicket);
+      // حجز المقاعد بشكل ذرّي حتى لا تتجاوز الرحلة 100 مقعد
+      const seatRef = ref(database,`seats/${form.date}/${selectedFlight.trainNumber}`);
+      const reserve = await runTransaction(seatRef,(cur)=>{
+        const used = Number(cur)||0;
+        if (used+form.passengers>SEATS_PER_TRIP) return;      // لا تكفي المقاعد => إلغاء العملية
+        return used+form.passengers;
+      });
+      if (!reserve.committed){
+        alert("عذراً، المقاعد المتبقية في هذه الرحلة لا تكفي لعدد الركاب");
+        setLoading(false); return;
+      }
+      try {
+        await push(ref(database,`tickets/${uid}`), ticketData);
+      } catch(err){
+        await runTransaction(seatRef,(cur)=>Math.max(0,(Number(cur)||0)-form.passengers));  // تراجع عن الحجز
+        throw err;
+      }
       setSuccessMsg(`تم حجز التذكرة بنجاح — ${form.from} ← ${form.to} | ${selectedFlight.trainNumber}`);
 
       
@@ -225,8 +240,14 @@ export default function App() {
   };
 
   const handleCancel = async (id:string)=>{
+    const t = tickets.find(x=>x.id===id);
     try {
       await update(ref(database,`tickets/${uid}/${id}`),{status:"ملغاة"});
+      if (t && t.status!=="ملغاة" && t.date && t.trainNumber){
+        // إرجاع مقاعد التذكرة الملغاة إلى الرحلة
+        runTransaction(ref(database,`seats/${t.date}/${t.trainNumber}`),(cur)=>Math.max(0,(Number(cur)||0)-(t.passengers||1)))
+          .catch(e=>console.error("seat release failed",e));
+      }
       setSuccessMsg("تم إلغاء التذكرة بنجاح");
       setTimeout(()=>setSuccessMsg(""),4000);
     } catch(e:any){ alert("خطأ: "+e?.message); }
@@ -316,11 +337,6 @@ export default function App() {
 
       {/* ----------------- Main ----------------- */}
       <main className="flex-1 p-4 md:p-8 overflow-y-auto">
-                {!isOnline && (
-          <div style={{background:"rgba(239,68,68,0.1)",border:"1px solid rgba(239,68,68,0.35)",borderRadius:"12px",padding:"10px 16px",marginBottom:"16px",color:"#fca5a5",fontSize:"13px"}}>
-            لا يوجد اتصال بالإنترنت
-          </div>
-        )}
         {successMsg && (
           <div style={{background:"rgba(34,197,94,0.1)",border:"1px solid rgba(34,197,94,0.3)",borderRadius:"12px",padding:"14px 20px",marginBottom:"20px",color:"#4ade80",display:"flex",alignItems:"center",gap:"10px",fontSize:"14px"}}>
             <IconText icon={CheckCircle2} size={18}>{successMsg}</IconText>
@@ -608,8 +624,7 @@ export default function App() {
                           <span style={{fontSize:"19px",fontWeight:"700",color:"#fff"}}>{f.arrivalTime}</span>
                         </div>
                         <div style={{display:"flex",gap:"8px"}}>
-                          <span style={{fontSize:"11px",padding:"2px 8px",borderRadius:"6px",background:f.type==="فائق السرعة"?"rgba(144,97,249,0.15)":f.type==="سريع"?"rgba(29,143,196,0.15)":"rgba(255,255,255,0.07)",color:f.type==="فائق السرعة"?"#c084fc":f.type==="سريع"?"#5ac8f5":"#94b4c1"}}>{f.type}</span>
-                          <span style={{fontSize:"11px",color:f.seats<=10?"#f97316":"#6a90a8"}}>{f.seats<=10?<IconText icon={AlertTriangle} size={12}>{f.seats} مقاعد فقط</IconText>:`${f.seats} مقعد`}</span>
+                          <span style={{fontSize:"11px",color:seatsLeft(f)<=10?"#f97316":"#6a90a8"}}>{seatsLeft(f)===0?"مكتملة":seatsLeft(f)<=10?<IconText icon={AlertTriangle} size={12}>{seatsLeft(f)} مقاعد فقط</IconText>:`${seatsLeft(f)} مقعد`}</span>
                         </div>
                       </div>
                       <div style={{textAlign:"center",minWidth:"72px"}}>
@@ -617,7 +632,7 @@ export default function App() {
                         <div style={{fontSize:"11px",color:"#6a90a8"}}>ريال</div>
                         {form.passengers>1 && <div style={{fontSize:"10px",color:"#4a6a7a"}}>{f.price} × {form.passengers}</div>}
                       </div>
-                      <button onClick={()=>{setSelectedFlight(f);setStep("confirm");}} style={{background:"linear-gradient(135deg,#1a5f8a,#1d8fc4)",border:"none",borderRadius:"10px",padding:"9px 16px",color:"#fff",fontWeight:"600",fontSize:"13px",cursor:"pointer",boxShadow:"0 4px 12px rgba(29,143,196,0.3)",whiteSpace:"nowrap"}}>اختر ←</button>
+                      <button disabled={seatsLeft(f)<form.passengers} onClick={()=>{setSelectedFlight(f);setStep("confirm");}} style={{background:"linear-gradient(135deg,#1a5f8a,#1d8fc4)",border:"none",borderRadius:"10px",padding:"9px 16px",color:"#fff",fontWeight:"600",fontSize:"13px",cursor:seatsLeft(f)<form.passengers?"not-allowed":"pointer",opacity:seatsLeft(f)<form.passengers?0.4:1,boxShadow:"0 4px 12px rgba(29,143,196,0.3)",whiteSpace:"nowrap"}}>{seatsLeft(f)<form.passengers?"لا تكفي المقاعد":"اختر ←"}</button>
                     </div>
                   ))}
                 </div>
@@ -632,7 +647,7 @@ export default function App() {
                     <div>
                       <div style={{fontSize:"12px",color:"#6a90a8",marginBottom:"2px"}}>الرحلة المختارة</div>
                       <div style={{fontSize:"22px",fontWeight:"700",color:"#fff"}}>{selectedFlight.departureTime} ← {selectedFlight.arrivalTime}</div>
-                      <div style={{fontSize:"12px",color:"#94b4c1",marginTop:"3px"}}>{form.from} ← {form.to} · {selectedFlight.duration} · {selectedFlight.type}</div>
+                      <div style={{fontSize:"12px",color:"#94b4c1",marginTop:"3px"}}>{form.from} ← {form.to} · {selectedFlight.duration}</div>
                     </div>
                     <div style={{textAlign:"left"}}>
                       <div style={{fontSize:"24px",fontWeight:"700",color:"#5ac8f5"}}>{selectedFlight.price*form.passengers} ريال</div>
