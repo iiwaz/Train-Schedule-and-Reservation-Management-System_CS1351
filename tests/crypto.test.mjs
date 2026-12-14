@@ -1,0 +1,18 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+process.env.RIHAL_TEST_SECRET = 'rihal-phase3-test-only-secret-not-for-production';
+const { encryptTicket, decryptTicket } = await import('../src/cryptoUtils.ts');
+const uid = 'test-uid-A';
+const ticket = { passengerName:'Test Passenger', passengerEmail:'test@example.invalid', from:'Riyadh', to:'Dammam', date:'2026-12-15', seatClass:'Economy', passengers:2, departureTime:'06:00', arrivalTime:'08:15', trainNumber:'RR-101', price:200, createdAt:1760000000000, status:'confirmed' };
+const fallback = (stored) => ({passengerName:'(تعذّر فك التشفير)',passengerEmail:'',from:'-',to:'-',date:'',seatClass:'',passengers:0,departureTime:'',arrivalTime:'',trainNumber:'',price:0,createdAt:stored.createdAt,status:stored.status});
+test('WB-P1: null record returns unchanged', async()=> assert.equal(await decryptTicket(null,uid),null));
+test('WB-P2: legacy plaintext record returns unchanged', async()=> assert.deepEqual(await decryptTicket(ticket,uid),ticket));
+test('WB-P3: correct key decrypts ticket and retains metadata', async()=> assert.deepEqual(await decryptTicket(await encryptTicket(ticket,uid),uid),ticket));
+test('WB-P4: malformed payload returns fallback', async()=> { const s={enc:'invalid',createdAt:ticket.createdAt,status:ticket.status}; assert.deepEqual(await decryptTicket(s,uid),fallback(s)); });
+test('F-05: encrypted storage exposes only expected envelope fields',async()=>{ const s=await encryptTicket(ticket,uid); assert.deepEqual(Object.keys(s).sort(),['createdAt','enc','status','v']); assert.equal(s.v,1); assert.equal(s.createdAt,ticket.createdAt); assert.equal(s.status,ticket.status); assert.ok(!JSON.stringify(s).includes(ticket.passengerEmail)); assert.ok(!JSON.stringify(s).includes(ticket.passengerName)); });
+test('F-06: non-string enc passes through unchanged',async()=>{const s={enc:123}; assert.equal(await decryptTicket(s,uid),s);});
+test('NF-S01: wrong user ID cannot decrypt protected record',async()=>{const s=await encryptTicket(ticket,uid); assert.deepEqual(await decryptTicket(s,'test-uid-B'),fallback(s));});
+test('NF-S02: ciphertext tampering rejected',async()=>{const s=await encryptTicket(ticket,uid); const [iv,c]=s.enc.split('.'); const b=Buffer.from(c,'base64'); b[0]^=1; const altered={...s,enc:iv+'.'+b.toString('base64')}; assert.deepEqual(await decryptTicket(altered,uid),fallback(altered));});
+test('NF-S03: independent encryptions use different IVs',async()=>{const a=await encryptTicket(ticket,uid), b=await encryptTicket(ticket,uid); assert.notEqual(a.enc.split('.')[0],b.enc.split('.')[0]); assert.equal(Buffer.from(a.enc.split('.')[0],'base64').length,12);});
+test('F-07: Unicode ticket data round trips',async()=>{const t={...ticket,passengerName:'راكب تجريبي'}; assert.deepEqual(await decryptTicket(await encryptTicket(t,uid),uid),t);});
+test('NF-P01: 100 concurrent encryption/decryption round trips',async(t)=>{ const start=performance.now(); const results=await Promise.all(Array.from({length:100},async(_,i)=>{const record={...ticket,price:i}; return [record,await decryptTicket(await encryptTicket(record,uid),uid)];})); for(const [a,b] of results) assert.deepEqual(a,b); const ms=performance.now()-start; t.diagnostic('100 round trips: '+ms.toFixed(2)+' ms; proposed limit 5000 ms'); assert.ok(ms<5000); });

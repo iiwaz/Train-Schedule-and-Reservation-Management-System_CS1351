@@ -1,0 +1,16 @@
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { executeR2NetworkContingency as reserve, syncPendingReservations as sync } from '../src/reservationContingency.ts';
+const key='rihal_pending_reservations';
+const data={enc:'test.envelope',createdAt:123,status:'confirmed'};
+let db, store;
+const online=(value)=>Object.defineProperty(globalThis,'navigator',{value:{onLine:value},configurable:true});
+beforeEach(()=>{db={next:0,records:new Map(),fail:false};store=new Map();globalThis.localStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)};online(true);});
+const pending=()=>JSON.parse(store.get(key)??'[]');
+test('F-R01: online reservation saved using database stub',async()=>{assert.equal(await reserve(data,db,'A'),'Reservation saved successfully!');assert.deepEqual([...db.records.values()],[data]);});
+test('F-R02: offline reservation queued without database write',async()=>{online(false);assert.equal(await reserve(data,db,'A'),'Connection lost. Reservation saved locally.');assert.deepEqual(pending(),[{uid:'A',data}]);assert.equal(db.records.size,0);});
+test('F-R03: database failure queues reservation',async()=>{db.fail=true;assert.equal(await reserve(data,db,'A'),'Connection interrupted. Reservation saved locally.');assert.equal(pending().length,1);});
+test('F-R04: successful synchronization removes queued booking',async()=>{online(false);await reserve(data,db,'A');online(true);await sync(db,'A');assert.deepEqual(pending(),[]);assert.deepEqual([...db.records.values()],[data]);});
+test('F-R05: another account queue entry stays untouched',async()=>{online(false);await reserve(data,db,'B');online(true);await sync(db,'A');assert.equal(db.records.size,0);assert.equal(pending()[0].uid,'B');});
+test('F-R06: failed synchronization retains queued booking',async()=>{online(false);await reserve(data,db,'A');online(true);db.fail=true;await sync(db,'A');assert.equal(pending().length,1);assert.equal(db.records.size,0);});
+test('F-R07: connection status notification and cleanup',async()=>{const {watchConnectionStatus}=await import('../src/reservationContingency.ts');const events=new EventTarget();globalThis.window=events;const seen=[];const stop=watchConnectionStatus(v=>seen.push(v));events.dispatchEvent(new Event('offline'));events.dispatchEvent(new Event('online'));stop();events.dispatchEvent(new Event('offline'));assert.deepEqual(seen,[true,false,true]);});
