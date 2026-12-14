@@ -1,0 +1,36 @@
+name: Phase 3 - Automated Testing
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  automated-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Run functional, security and performance tests
+        shell: bash
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          node --disable-warning=ExperimentalWarning --import ./tests/register.mjs --experimental-test-coverage --test-coverage-include='src/*.ts' --test tests/*.test.mjs | tee test-results/ci-test-results.txt
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-test-results
+          path: test-results/ci-test-results.txt
+  integration-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - run: npm ci
+      - run: npm run build
